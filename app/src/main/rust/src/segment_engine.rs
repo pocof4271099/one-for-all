@@ -133,7 +133,24 @@ const WORKER_HEADER_TIMEOUT_TOR: Duration = Duration::from_secs(40);
 const WORKER_READ_IDLE_TIMEOUT_CLEARNET: Duration = Duration::from_secs(25);
 const WORKER_READ_IDLE_TIMEOUT_TOR: Duration = Duration::from_secs(45);
 /// YouTube HLS (`googlevideo.com` `.m3u8`) segment concurrency cap to avoid GVS rate throttling.
-const YT_HLS_MAX_CONNECTIONS: u8 = 4;
+const YT_HLS_VIDEO_CONNECTIONS: u8 = 16;
+const YT_HLS_AUDIO_CONNECTIONS: u8 = 4;
+
+fn yt_hls_connections(is_audio: bool) -> u8 {
+    if is_audio {
+        YT_HLS_AUDIO_CONNECTIONS
+    } else {
+        YT_HLS_VIDEO_CONNECTIONS
+    }
+}
+
+/// A plain googlevideo HLS media playlist that the native downloader can fetch itself.
+fn is_native_yt_hls_playlist(url: &str) -> bool {
+    is_youtube_or_googlevideo_host(url)
+        && Url::parse(url).is_ok_and(|u| {
+            u.path().ends_with(".m3u8") || u.path().contains("/hls_playlist/")
+        })
+}
 /// Deterministic jittered exponential backoff curve for `.onion` transient retries (ms).
 const ONION_BACKOFF_SCHEDULE_MS: [u64; 7] = [1_000, 2_000, 4_000, 6_000, 10_000, 15_000, 20_000];
 
@@ -1268,7 +1285,7 @@ impl SegmentEngine {
                 max_conns = max_conns.clamp(MIN_CONNECTIONS, MAX_CONNECTIONS);
             }
         } else if effective_protocol == DownloadProtocol::Hls && is_googlevideo_url(&clean_url) {
-            max_conns = max_conns.min(YT_HLS_MAX_CONNECTIONS).max(1);
+            max_conns = max_conns.min(yt_hls_connections(req.is_audio_track)).max(1);
         }
 
         let mut merged_custom_headers = ytdlp_ctx
@@ -1556,6 +1573,18 @@ impl SegmentEngine {
 
         state.trigger_cancel_and_abort();
         let _ = crate::cancel_ytdlp_download_from_native(task_id);
+
+        let (status, child_id) = {
+            let task = state.task.read();
+            (task.status, task.child_task_id.clone())
+        };
+        if matches!(status, DownloadStatus::Failed | DownloadStatus::Completed) {
+            // A finished video can still have a running audio child.
+            if let Some(child_id) = child_id.filter(|c| c != task_id) {
+                let _ = self.pause_task(&child_id);
+            }
+            return Ok(());
+        }
 
         let snap = {
             let mut task = state.task.write();
@@ -1923,7 +1952,22 @@ impl SegmentEngine {
             None
         };
 
-        // 1. Immediately signal cancel + abort BOTH Tokio tasks BEFORE touching disk/SQLite
+        let child_failed_first = child_state_opt
+            .as_ref()
+            .is_some_and(|c| c.task.read().status == DownloadStatus::Failed);
+        let parent_reason = if child_failed_first && !reason.starts_with("Audio track failed") {
+            format!("Audio track failed: {reason}")
+        } else {
+            reason.to_string()
+        };
+
+        // 1. Stop any yt-dlp process (aborting the future does not), then both Tokio tasks
+        if parent_state_opt.is_some() {
+            let _ = crate::cancel_ytdlp_download_from_native(parent_id);
+        }
+        if child_state_opt.is_some() {
+            let _ = crate::cancel_ytdlp_download_from_native(child_id);
+        }
         if let Some(ref parent_state) = parent_state_opt {
             parent_state.trigger_cancel_and_abort();
         }
@@ -1958,9 +2002,10 @@ impl SegmentEngine {
         if let Some(ref parent_state) = parent_state_opt {
             let snap = {
                 let mut task = parent_state.task.write();
+                let newly_failed = task.status != DownloadStatus::Failed;
                 task.status = DownloadStatus::Failed;
                 if task.error_message.is_none() {
-                    task.error_message = Some(reason.to_string());
+                    task.error_message = Some(parent_reason.clone());
                 }
                 task.child_task_id = None;
                 parent_state.aggregate_speed_bps.store(0, Ordering::Release);
@@ -1993,12 +2038,22 @@ impl SegmentEngine {
                         staging_paths.push(mux.audio_path.clone());
                     }
                 }
+                if newly_failed {
+                    error!(
+                        "Download task {} FAILED ({}/{} bytes, onion={}): {}",
+                        task.id,
+                        task.downloaded_bytes,
+                        task.total_bytes,
+                        is_onion_url(&task.url),
+                        parent_reason
+                    );
+                }
                 task.clone()
             };
             let _ = self.storage.update_existing_task(&snap);
             // Re-trigger cancel/abort in case a concurrent spawn raced during lock release
             parent_state.trigger_cancel_and_abort();
-            parent_state.notify_terminal(Err(reason.to_string()));
+            parent_state.notify_terminal(Err(parent_reason.clone()));
         }
         if let Some(ref child_state) = child_state_opt {
             child_state.notify_terminal(Err(reason.to_string()));
@@ -3281,7 +3336,7 @@ impl SegmentEngine {
                 task.custom_headers = final_headers;
                 if is_hls_now {
                     task.protocol = DownloadProtocol::Hls;
-                    task.max_connections = YT_HLS_MAX_CONNECTIONS;
+                    task.max_connections = yt_hls_connections(is_audio);
                 } else if is_googlevideo_url(&final_resolved_url) {
                     task.protocol = DownloadProtocol::YouTube;
                     task.supports_range = true;
@@ -3346,7 +3401,7 @@ impl SegmentEngine {
             yt_vid_snap.as_deref(),
             state.yt_is_hls_or_dash.load(Ordering::Acquire) || ctx_is_hls_or_dash,
         );
-        if is_yt_hls_or_dash {
+        if is_yt_hls_or_dash && !is_native_yt_hls_playlist(&initial_task.url) {
             info!(
                 "Task {} detected YouTube HLS/DASH/manifest stream; handing off directly to yt-dlp fallback",
                 initial_task.id
@@ -4787,9 +4842,14 @@ impl SegmentEngine {
         // Reset live byte counters when starting an HLS download pass
         state.sync_downloaded_bytes(0);
 
+        // Paired tracks write to their `.part` staging file; single tasks to the public path.
+        let is_staged = initial_task.storage_path.is_some();
+        if is_staged {
+            let _ = std::fs::remove_file(initial_task.active_disk_path());
+        }
         let file_handle = Arc::new(self.open_output_file_with_fallback(
             &state,
-            &initial_task.final_path,
+            initial_task.active_disk_path(),
             0,
         )?);
 
@@ -4824,7 +4884,7 @@ impl SegmentEngine {
         let hls_conns = if is_googlevideo_url(&initial_task.url) {
             initial_task
                 .max_connections
-                .min(YT_HLS_MAX_CONNECTIONS)
+                .min(yt_hls_connections(state.is_audio_track.load(Ordering::Acquire)))
                 .max(1)
         } else {
             initial_task
@@ -4865,17 +4925,15 @@ impl SegmentEngine {
         let summary = match hls_res {
             Ok(s) => s,
             Err(err) => {
-                if is_youtube_or_googlevideo_host(&initial_task.url) {
-                    return Err(EngineError::InvalidState(err.to_string()));
-                }
                 warn!(
-                    "Native Rust HLS failed for task {} ({err}); attempting yt-dlp generic HLS fallback on direct .m3u8 URL",
+                    "Native Rust HLS failed for task {} ({err}); attempting yt-dlp fallback",
                     initial_task.id
                 );
+                let fallback_task = state.task.read().clone();
                 return self
                     .run_ytdlp_native_track_fallback(
                         &state,
-                        initial_task.active_disk_path(),
+                        fallback_task.active_disk_path(),
                         &cancel_rx,
                     )
                     .await;
@@ -4885,7 +4943,7 @@ impl SegmentEngine {
         // Rename `.ts` -> `.mp4` automatically if stream was fMP4 (init segment + `.m4s`)
         let mut final_path = state.task.read().final_path.clone();
         let mut final_name = state.task.read().name.clone();
-        if summary.is_fmp4 && final_path.to_ascii_lowercase().ends_with(".ts") {
+        if !is_staged && summary.is_fmp4 && final_path.to_ascii_lowercase().ends_with(".ts") {
             let mp4_path = format!("{}.mp4", &final_path[..final_path.len() - 3]);
             if std::fs::rename(&final_path, &mp4_path).is_ok() {
                 final_path = mp4_path;
@@ -5078,8 +5136,12 @@ impl SegmentEngine {
             .as_ref()
             .and_then(Weak::upgrade);
 
+        let queued_state = Arc::clone(state);
         let fallback_res = tokio::task::spawn_blocking(move || {
             let _slot_hold = blocking_run_hold;
+            if queued_state.cancelled.load(Ordering::Acquire) {
+                return Err("cancelled before yt-dlp started".to_string());
+            }
             crate::run_ytdlp_track_download_from_native(
                 &jni_task_id,
                 &jni_webpage,
@@ -8951,10 +9013,6 @@ fn parse_content_range_strict(header_value: &str) -> Option<(u64, u64, Option<u6
     Some((r_start, r_end, r_total))
 }
 
-fn parse_content_range_total(header_value: &str) -> Option<u64> {
-    parse_content_range_strict(header_value).and_then(|(_, _, total)| total)
-}
-
 #[inline]
 fn is_html_or_text_error_mime(ct: &str) -> bool {
     let short = ct.split(';').next().unwrap_or(ct).trim().to_ascii_lowercase();
@@ -9234,49 +9292,6 @@ fn parse_gvs_clen(url_str: &str) -> Option<u64> {
         }
     }
     None
-}
-
-fn parse_gvs_itag(url_str: &str) -> Option<u32> {
-    let parsed = Url::parse(url_str).ok()?;
-    for (k, v) in parsed.query_pairs() {
-        if k == "itag" {
-            if let Ok(tag) = v.parse::<u32>() {
-                return Some(tag);
-            }
-        }
-    }
-    None
-}
-
-fn infer_target_height_from_task(url_str: &str, task_name: &str) -> Option<u32> {
-    let lower = task_name.to_ascii_lowercase();
-    for (needle, height) in [
-        ("4320p", 4320u32),
-        ("2160p", 2160u32),
-        ("1440p", 1440u32),
-        ("1080p", 1080u32),
-        ("720p", 720u32),
-        ("480p", 480u32),
-        ("360p", 360u32),
-        ("240p", 240u32),
-        ("144p", 144u32),
-    ] {
-        if lower.contains(needle) {
-            return Some(height);
-        }
-    }
-    match parse_gvs_itag(url_str)? {
-        402 | 571 | 272 => Some(4320),
-        313 | 315 | 401 | 337 | 701 | 266 => Some(2160),
-        271 | 308 | 400 | 336 | 700 | 264 => Some(1440),
-        137 | 299 | 248 | 303 | 399 | 335 | 699 | 614 | 616 | 617 | 270 | 96 | 301 => Some(1080),
-        22 | 136 | 298 | 247 | 302 | 398 | 334 | 698 | 232 | 609 | 612 | 95 | 300 => Some(720),
-        135 | 244 | 397 | 333 | 697 | 231 | 606 | 94 => Some(480),
-        18 | 134 | 243 | 396 | 332 | 696 | 230 | 605 | 93 => Some(360),
-        133 | 242 | 395 | 331 | 695 | 229 | 604 | 92 => Some(240),
-        160 | 278 | 394 | 330 | 694 | 269 | 602 | 603 | 91 => Some(144),
-        _ => None,
-    }
 }
 
 fn join_download_path(dir: &str, filename: &str) -> String {

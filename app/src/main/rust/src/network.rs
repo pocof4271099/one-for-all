@@ -910,6 +910,18 @@ impl NetworkManager {
             return latest_assigned;
         }
 
+        // Cold boot: Android reports `Unknown` just before the real capability callback. The
+        // clients are brand new, so record the generation without rebuilding or waking workers.
+        if network_type == NetworkType::Unknown
+            && rebind_guard.last_network_type == NetworkType::Unknown
+            && rebind_guard.last_rebind_instant.is_none()
+            && !orbot_enabled
+        {
+            rebind_guard.latest_gen = candidate_gen;
+            debug!("Skipping cold-start rebind for NetworkType::Unknown (gen={candidate_gen})");
+            return candidate_gen;
+        }
+
         let now = Instant::now();
         let orbot_unchanged = rebind_guard.last_orbot_enabled == orbot_enabled
             && rebind_guard.last_orbot_proxy_url == active_proxy;

@@ -2446,8 +2446,6 @@ impl MediaFetcher {
                     );
                     if let Some(seq) = youtube_innertube::webview_player_payload_seq(vid) {
                         if Some(seq) != tried_webview_seq || !tried_webview_with_pot {
-                            tried_webview_seq = Some(seq);
-                            tried_webview_with_pot = true;
                             let wv_client = self.network.clearnet_client();
                             match youtube_innertube::try_resolve_webview_direct(&wv_client, vid)
                                 .await
@@ -5424,9 +5422,11 @@ pub(crate) fn build_youtube_media_result(
         .filter(|f| f.has_audio && !f.has_video)
         .collect();
 
+    // `c=ANDROID` URLs are refused by GVS, so anything else (HLS included) ranks above them.
     let cmp_audio = |a: &&RawYtDlpFormat, b: &&RawYtDlpFormat| {
-        (!a.is_hls)
-            .cmp(&(!b.is_hls))
+        (!is_android_gvs_url(&a.url))
+            .cmp(&(!is_android_gvs_url(&b.url)))
+            .then_with(|| (!a.is_hls).cmp(&(!b.is_hls)))
             .then_with(|| {
                 a.abr_kbps
                     .max(a.tbr_kbps)
@@ -5462,7 +5462,11 @@ pub(crate) fn build_youtube_media_result(
         })
         .max_by(|a, b| cmp_audio(a, b));
 
+    let usable = |f: &&RawYtDlpFormat| !is_android_gvs_url(&f.url);
     let best_any_audio = best_m4a_audio
+        .filter(usable)
+        .or_else(|| best_webm_audio.filter(usable))
+        .or(best_m4a_audio)
         .or(best_webm_audio)
         .or_else(|| audio_only.iter().copied().max_by(|a, b| cmp_audio(a, b)));
 
@@ -5491,41 +5495,34 @@ pub(crate) fn build_youtube_media_result(
 
     for ((tier_p, is_high_fps, codec_family), candidates) in video_buckets {
         let preferred_audio = match codec_family {
-            VideoCodecFamily::Vp9 => best_webm_audio.or(best_any_audio),
-            VideoCodecFamily::H264 | VideoCodecFamily::Av1 => best_m4a_audio.or(best_any_audio),
+            VideoCodecFamily::Vp9 => best_webm_audio.filter(usable).or(best_any_audio),
+            VideoCodecFamily::H264 | VideoCodecFamily::Av1 => {
+                best_m4a_audio.filter(usable).or(best_any_audio)
+            }
         };
 
-        let direct_adaptive = candidates
-            .iter()
-            .copied()
-            .filter(|c| !c.is_hls && !c.has_audio)
-            .max_by(|a, b| compare_video_bucket_candidates(a, b));
-        let direct_progressive = candidates
-            .iter()
-            .copied()
-            .filter(|c| !c.is_hls && c.has_audio)
-            .max_by(|a, b| compare_video_bucket_candidates(a, b));
-        let hls_candidate = candidates
-            .iter()
-            .copied()
-            .filter(|c| c.is_hls)
-            .max_by(|a, b| compare_video_bucket_candidates(a, b));
-
-        let (chosen, paired_audio) = if let (Some(adapt), Some(audio)) =
-            (direct_adaptive, preferred_audio)
-        {
-            (adapt, Some(audio))
-        } else if let Some(prog) = direct_progressive {
-            (prog, None)
-        } else if let Some(adapt) = direct_adaptive {
-            (adapt, best_any_audio)
-        } else if let Some(hls) = hls_candidate {
-            if hls.has_audio {
-                (hls, None)
+        let best_of = |android: bool, want: fn(&RawYtDlpFormat) -> bool| {
+            candidates
+                .iter()
+                .copied()
+                .filter(|c| is_android_gvs_url(&c.url) == android && want(c))
+                .max_by(|a, b| compare_video_bucket_candidates(a, b))
+        };
+        let pick = |android: bool| {
+            let adaptive = best_of(android, |c| !c.is_hls && !c.has_audio);
+            let progressive = best_of(android, |c| !c.is_hls && c.has_audio);
+            let hls = best_of(android, |c| c.is_hls);
+            if let (Some(adapt), Some(audio)) = (adaptive, preferred_audio) {
+                Some((adapt, Some(audio)))
+            } else if let Some(prog) = progressive {
+                Some((prog, None))
+            } else if let Some(adapt) = adaptive {
+                Some((adapt, best_any_audio))
             } else {
-                (hls, preferred_audio)
+                hls.map(|h| (h, if h.has_audio { None } else { preferred_audio }))
             }
-        } else {
+        };
+        let Some((chosen, paired_audio)) = pick(false).or_else(|| pick(true)) else {
             continue;
         };
 
@@ -5535,7 +5532,10 @@ pub(crate) fn build_youtube_media_result(
             VideoCodecFamily::H264 | VideoCodecFamily::Av1 => "mp4",
         };
         let fps_u32 = chosen.fps.map(|f| f.round() as u32);
-        let quality_label = build_youtube_quality_label(tier_p, is_high_fps, codec_family);
+        let mut quality_label = build_youtube_quality_label(tier_p, is_high_fps, codec_family);
+        if chosen.is_hls {
+            quality_label.push_str(" HLS");
+        }
         let paired_audio_bytes = paired_audio.map(|a| a.total_bytes).unwrap_or(0);
         let combined_bytes = chosen.total_bytes.saturating_add(paired_audio_bytes);
         let needs_mux = !chosen.has_audio && paired_audio.is_some();
@@ -6185,6 +6185,11 @@ pub(crate) fn resolve_youtube_standard_tier(width: Option<u32>, height: Option<u
         144
     };
     Some(tier)
+}
+
+/// True for `c=ANDROID` stream URLs, written as a query pair or an HLS path component.
+fn is_android_gvs_url(url: &str) -> bool {
+    extract_gvs_client_name(url).is_some_and(|c| c == "ANDROID") || url.contains("/c/ANDROID/")
 }
 
 fn compare_video_bucket_candidates(a: &RawYtDlpFormat, b: &RawYtDlpFormat) -> std::cmp::Ordering {

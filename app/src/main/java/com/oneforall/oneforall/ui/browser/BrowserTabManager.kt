@@ -232,7 +232,6 @@ class BrowserTabManager {
   private val lastPageUrlByTab = ConcurrentHashMap<String, String>()
   private val lastUserAgentByTab = ConcurrentHashMap<String, String>()
   private val latestYtVisitorData = ConcurrentHashMap<String, String>()
-  private val lastDispatchedYtSession = ConcurrentHashMap<String, String>()
   private val lastDispatchedSessionRef = AtomicReference<SessionDispatchKey?>(null)
   private val lastDispatchedSessionByVid = ConcurrentHashMap<String, SessionDispatchKey>()
   private val loggedVideoPlaybackDiagByVid = ConcurrentHashMap<String, Int>()
@@ -248,7 +247,6 @@ class BrowserTabManager {
   private val lastLoggedPoTokenByVid = ConcurrentHashMap<String, String>()
   private val pendingGlobalPoToken = AtomicReference("")
   private val cachedActiveYoutubeVideoId = AtomicReference("")
-  private val cachedVisitorData = AtomicReference("")
   private val pendingPauseTimersRef = AtomicReference<Runnable?>(null)
   private val pendingBackgroundPauseRef = AtomicReference<Runnable?>(null)
 
@@ -830,7 +828,6 @@ class BrowserTabManager {
       lastPageUrlByTab.clear()
       lastUserAgentByTab.clear()
       latestYtVisitorData.clear()
-      lastDispatchedYtSession.clear()
       lastDispatchedSessionRef.set(null)
       lastDispatchedSessionByVid.clear()
       loggedVideoPlaybackDiagByVid.clear()
@@ -844,6 +841,7 @@ class BrowserTabManager {
       activeTabYoutubeVideoId = ""
       cachedActiveYoutubeVideoId.set("")
       cachedVisitorData.set("")
+      cachedYoutubeCookies.set("")
       lastInterceptedPot.set("")
       activeTabUserAgent = ""
       _state.value = BrowserTabsUiState()
@@ -1896,6 +1894,30 @@ class BrowserTabManager {
       }
     }
 
+    /** Logs the SABR source once per new token, then follows the normal session-token path. */
+    @Keep
+    @JavascriptInterface
+    fun onSabrPoToken(
+      videoId: String?,
+      visitorData: String?,
+      poToken: String?,
+    ) {
+      val cleanPot = poToken?.trim().orEmpty()
+      if (cleanPot.length !in MIN_SABR_PO_TOKEN_CHARS..MAX_SABR_PO_TOKEN_CHARS) return
+      val pageUrl = lastPageUrlByTab[tabId].orEmpty().ifBlank { this@BrowserTabManager.activeTabUrl }
+      val urlVid = extractYouTubeVideoId(pageUrl)
+      val cleanVid = videoId?.trim()?.takeIf { it.length in 6..20 } ?: urlVid.orEmpty()
+      if (isWatchOrShortsVideoUrl(pageUrl) && urlVid != null && cleanVid != urlVid) return
+      val logKey = cleanVid.ifEmpty { "unknown" }
+      if (lastLoggedPoTokenByVid.put(logKey, cleanPot) != cleanPot) {
+        Log.i(
+          TAG,
+          "Captured WebView poToken (source=sabr_proto_19_2, vid=$logKey, len=${cleanPot.length})",
+        )
+      }
+      onSessionTokens(cleanVid, visitorData, cleanPot)
+    }
+
     @Keep
     @JavascriptInterface
     fun onSessionTokens(
@@ -2388,11 +2410,10 @@ class BrowserTabManager {
         .ifEmpty { latestYtVisitorData[GLOBAL_VISITOR_KEY].orEmpty() }
     val effectivePot = cleanPot.ifEmpty { lastJsPoTokenByVid[cleanVid].orEmpty() }
     if (effectiveVisitor.isEmpty() && effectivePot.isEmpty()) return
-    val dedupeKey = "$effectiveVisitor|$effectivePot"
-    if (lastDispatchedYtSession.put(cleanVid, dedupeKey) == dedupeKey) return
     ioScope.launch {
       runCatching {
         val cookies = CookieManager.getInstance().getCookie("https://www.youtube.com").orEmpty()
+        cachedYoutubeCookies.set(cookies)
         val fullKey =
           SessionDispatchKey(
             videoId = cleanVid,
@@ -2702,6 +2723,12 @@ class BrowserTabManager {
         if (!window.__ofaSentLiveStreams) {
           window.__ofaSentLiveStreams = Object.create(null);
         }
+        if (!window.__ofaSabrPotByVid) {
+          window.__ofaSabrPotByVid = Object.create(null);
+        }
+        if (!window.__ofaPlayerJsRetryByVid) {
+          window.__ofaPlayerJsRetryByVid = Object.create(null);
+        }
         if (!window.__ofaPotCapturedByVid) {
           window.__ofaPotCapturedByVid = Object.create(null);
         }
@@ -2761,17 +2788,34 @@ class BrowserTabManager {
           } catch (_rv) {}
           return '';
         }
+        function absolutePlayerJsUrl(raw){
+          try {
+            if (typeof raw !== 'string' || raw.indexOf('/s/player/') === -1) return '';
+            var u = new URL(raw, 'https://www.youtube.com/');
+            if (u.protocol !== 'https:') return '';
+            if (u.hostname !== 'www.youtube.com' && u.hostname !== 'm.youtube.com') return '';
+            return u.href;
+          } catch (_au) {}
+          return '';
+        }
         function readPlayerJsUrl(){
           try {
-            var direct = readYtCfg('PLAYER_JS_URL');
-            if (typeof direct === 'string' && direct.indexOf('/s/player/') !== -1) {
-              return direct;
-            }
+            var direct = absolutePlayerJsUrl(readYtCfg('PLAYER_JS_URL'));
+            if (direct) return direct;
             var scripts = document.getElementsByTagName('script');
             for (var i = 0; i < scripts.length; i++) {
               var src = scripts[i] && scripts[i].src;
-              if (typeof src === 'string' && src.indexOf('/s/player/') !== -1 && src.indexOf('base.js') !== -1) {
-                return src;
+              if (typeof src === 'string' && src.indexOf('base.js') !== -1) {
+                var fromTag = absolutePlayerJsUrl(src);
+                if (fromTag) return fromTag;
+              }
+            }
+            var cfgMap = readYtCfg('WEB_PLAYER_CONTEXT_CONFIGS');
+            if (cfgMap && typeof cfgMap === 'object') {
+              var keys = Object.keys(cfgMap);
+              for (var k = 0; k < keys.length; k++) {
+                var fromCfg = absolutePlayerJsUrl(cfgMap[keys[k]] && cfgMap[keys[k]].jsUrl);
+                if (fromCfg) return fromCfg;
               }
             }
           } catch (_pj) {}
@@ -2900,7 +2944,7 @@ class BrowserTabManager {
               payloadObj.sts = sts;
             }
             var sid = pr.serviceIntegrityDimensions || (rawObj && rawObj.serviceIntegrityDimensions);
-            if (sid && typeof sid.poToken === 'string' && sid.poToken.length >= 16) {
+            if (!window.__ofaSabrPotByVid[prVid] && sid && typeof sid.poToken === 'string' && sid.poToken.length >= 16) {
               payloadObj.serviceIntegrityDimensions = { poToken: sid.poToken };
               emitSessionTokens(prVid, vd, sid.poToken);
             } else if (vd) {
@@ -2909,6 +2953,13 @@ class BrowserTabManager {
             var compact = JSON.stringify(payloadObj);
             window.__ofaSentYtVids[prVid] = sig;
             window.OneForAllYtHook.onPlayerResponse(prVid, href, compact);
+            // base.js can load after the first response: look again so Rust still gets its URL.
+            if (!playerJsUrl && !window.__ofaPlayerJsRetryByVid[prVid]) {
+              window.__ofaPlayerJsRetryByVid[prVid] = true;
+              setTimeout(inspectGlobals, 500);
+              setTimeout(inspectGlobals, 1500);
+              setTimeout(inspectGlobals, 3500);
+            }
             return true;
           } catch (_e) { return false; }
         }
@@ -3087,6 +3138,96 @@ class BrowserTabManager {
           } catch (_bv) {}
           return null;
         }
+        function readProtoVarint(bytes, pos, end){
+          var value = 0;
+          var scale = 1;
+          for (var i = 0; i < 10 && pos < end; i++) {
+            var b = bytes[pos++];
+            value += (b & 127) * scale;
+            if (b < 128) return { value: value, next: pos };
+            scale *= 128;
+          }
+          return null;
+        }
+        // Returns [start, end) of the last length-delimited `wanted` field, or null if the
+        // field is absent or the message is malformed.
+        function findProtoBytesField(bytes, start, end, wanted){
+          var pos = start;
+          var found = null;
+          while (pos < end) {
+            var tag = readProtoVarint(bytes, pos, end);
+            if (!tag) return null;
+            pos = tag.next;
+            var field = Math.floor(tag.value / 8);
+            var wire = tag.value % 8;
+            if (field === 0) return null;
+            if (wire === 0) {
+              var skipped = readProtoVarint(bytes, pos, end);
+              if (!skipped) return null;
+              pos = skipped.next;
+            } else if (wire === 1) {
+              pos += 8;
+            } else if (wire === 5) {
+              pos += 4;
+            } else if (wire === 2) {
+              var len = readProtoVarint(bytes, pos, end);
+              if (!len || len.value > end - len.next) return null;
+              if (field === wanted) found = [len.next, len.next + len.value];
+              pos = len.next + len.value;
+            } else {
+              return null;
+            }
+            if (pos > end) return null;
+          }
+          return found;
+        }
+        // VideoPlaybackAbrRequest.streamer_context (19) -> StreamerContext.po_token (2).
+        function extractSabrPoToken(bytes){
+          try {
+            if (!bytes || !bytes.length || bytes.length > 1048576) return '';
+            var context = findProtoBytesField(bytes, 0, bytes.length, 19);
+            if (!context) return '';
+            var token = findProtoBytesField(bytes, context[0], context[1], 2);
+            if (!token) return '';
+            var size = token[1] - token[0];
+            if (size < 32 || size > 512) return '';
+            var binary = '';
+            for (var i = token[0]; i < token[1]; i++) binary += String.fromCharCode(bytes[i]);
+            var pot = btoa(binary).replace(/\+/g, '-').replace(/\//g, '_');
+            return (pot.length >= 44 && pot.length <= 512) ? pot : '';
+          } catch (_sx) {}
+          return '';
+        }
+        function emitSabrPoToken(bytes, vid){
+          try {
+            var pot = extractSabrPoToken(bytes);
+            var hook = window.OneForAllYtHook;
+            if (!pot || !hook || typeof hook.onSabrPoToken !== 'function') return;
+            if (vid) {
+              window.__ofaSabrPotByVid[vid] = pot;
+              window.__ofaPotCapturedByVid[vid] = true;
+            }
+            var key = 'sabr|' + vid + '|' + pot;
+            if (window.__ofaSentPoTokens[key]) return;
+            window.__ofaSentPoTokens[key] = true;
+            hook.onSabrPoToken(vid, readVisitorData(null), pot);
+          } catch (_se) {}
+        }
+        // Only reads the body: the caller's buffer, Blob or Request is never modified or consumed.
+        function captureSabrBody(url, method, body){
+          try {
+            if (!body || method !== 'POST' || url.indexOf('googlevideo.com/videoplayback') === -1) return;
+            var vid = extractWatchVid(location && location.href ? location.href : '');
+            if (typeof Blob !== 'undefined' && body instanceof Blob) {
+              if (body.size > 1048576) return;
+              body.arrayBuffer().then(function(buf){
+                emitSabrPoToken(new Uint8Array(buf), vid);
+              }).catch(function(){});
+            } else if (typeof body !== 'string') {
+              emitSabrPoToken(bodyBytesView(body), vid);
+            }
+          } catch (_cb) {}
+        }
         function summarizeProtoPoCandidates(bytes){
           try {
             if (!bytes || !bytes.length) return '';
@@ -3207,6 +3348,9 @@ class BrowserTabManager {
               (sid && typeof sid.poToken === 'string' && sid.poToken) ||
               (typeof obj.poToken === 'string' && obj.poToken) ||
               '';
+            // A player-request token must not replace the streaming (SABR) token for this video.
+            var potVid = optVid || extractWatchVid(location && location.href ? location.href : '');
+            if (window.__ofaSabrPotByVid[potVid]) pot = '';
             if ((pot && pot.length >= 16) || (vd && optVid)) {
               emitSessionTokens(optVid, vd, pot);
             }
@@ -3249,16 +3393,18 @@ class BrowserTabManager {
                   if (reqUrl) {
                     if (reqUrl.indexOf('googlevideo.com/videoplayback') !== -1) {
                       var gvsBody = (init && init.body) ? init.body : null;
+                      captureSabrBody(reqUrl, reqMethod, gvsBody);
                       emitLiveStream(reqUrl, 'fetch_gvs', reqMethod, gvsBody);
                       if (
                         !gvsBody &&
-                        reqUrl.indexOf('pot=') === -1 &&
                         reqMethod === 'POST' &&
                         typeof Request !== 'undefined' &&
                         input instanceof Request &&
                         typeof input.clone === 'function'
                       ) {
+                        var sabrVid = extractWatchVid(location && location.href ? location.href : '');
                         input.clone().arrayBuffer().then(function(buf){
+                          emitSabrPoToken(new Uint8Array(buf), sabrVid);
                           reportVideoPlaybackDiagnostic(reqUrl, 'fetch_gvs', reqMethod, buf);
                         }).catch(function(){});
                       }
@@ -3318,6 +3464,7 @@ class BrowserTabManager {
                   var m = this.__ofaYtMethod || 'GET';
                   if (u) {
                     if (u.indexOf('googlevideo.com/videoplayback') !== -1) {
+                      captureSabrBody(u, m, body);
                       emitLiveStream(u, 'xhr_gvs', m, body);
                     }
                     if (u.indexOf('/youtubei/v1/player') !== -1) {
@@ -3408,7 +3555,19 @@ class BrowserTabManager {
 
     @Volatile var latestYoutubePoToken: String = ""
 
+    private val cachedVisitorData = AtomicReference("")
+    private val cachedYoutubeCookies = AtomicReference("")
+
+    /**
+     * Latest `(poToken, visitorData, cookies)` seen by the browser. Safe on any thread: it only
+     * reads cached values and never calls into `WebView` or `CookieManager`.
+     */
+    fun getYoutubeSessionSnapshot(): Triple<String, String, String> =
+      Triple(latestYoutubePoToken, cachedVisitorData.get(), cachedYoutubeCookies.get())
+
     private const val MIN_PO_TOKEN_LENGTH = 16
+    private const val MIN_SABR_PO_TOKEN_CHARS = 44
+    private const val MAX_SABR_PO_TOKEN_CHARS = 512
     private const val GLOBAL_VISITOR_KEY = "__global__"
     private const val DEFAULT_ALLOWED_CORS_HEADERS =
       "x-goog-visitor-id, content-type, authorization, x-youtube-client-name, x-youtube-client-version, x-goog-authuser"

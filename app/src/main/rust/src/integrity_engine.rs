@@ -2513,7 +2513,6 @@ fn verify_isobmff_boxes(file: &mut File, file_len: u64) -> Result<(), ContainerV
 
         // ISO/IEC 14496-12: size == 0 means this box extends to the end of the file.
         if size32 == 0 {
-            box_count += 1;
             break;
         }
 
