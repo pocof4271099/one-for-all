@@ -313,4 +313,6 @@
     <string name="banner_action_view">View</string>
     <string name="banner_download_dismiss_cd">Swipe left, right, or up to dismiss</string>
     <string name="action_download_directly">Download Directly</string>
+    <string name="notif_time_limit_title">Downloads paused</string>
+    <string name="notif_time_limit_text">Android\'s background time limit was reached. Open the app and resume.</string>
 </resources>

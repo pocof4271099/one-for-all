@@ -172,6 +172,38 @@ class DownloadForegroundService : Service() {
 
   override fun onBind(intent: Intent?): IBinder? = null
 
+  /**
+   * Android 15+ caps background dataSync time. The service must stop within seconds of this
+   * callback or the system crashes the app, so stop first and pause tasks off the main thread.
+   */
+  override fun onTimeout(startId: Int, fgsType: Int) {
+    Log.w(TAG, "dataSync time limit reached; pausing downloads")
+    CoroutineScope(Dispatchers.IO).launch {
+      (application as? OneForAllApp)?.awaitNativeCoreReady()
+      pauseActiveTasks(NativeRustBridge.safeGetSnapshot())
+    }
+    stopSelfCleanly()
+    postTimeLimitNotification()
+  }
+
+  private fun postTimeLimitNotification() {
+    val notification =
+      NotificationCompat.Builder(this, buildNotification(EngineSnapshotDto()).channelId.orEmpty())
+        .setSmallIcon(android.R.drawable.stat_sys_warning)
+        .setContentTitle(getString(R.string.notif_time_limit_title))
+        .setContentText(getString(R.string.notif_time_limit_text))
+        .setContentIntent(
+          packageManager.getLaunchIntentForPackage(packageName)?.let {
+            PendingIntent.getActivity(this, 0, it, PendingIntent.FLAG_IMMUTABLE)
+          }
+        )
+        .setAutoCancel(true)
+        .build()
+    runCatching {
+      getSystemService(NotificationManager::class.java)?.notify(NOTIFICATION_ID + 1, notification)
+    }.onFailure { Log.w(TAG, "time-limit notification failed: ${it.message}") }
+  }
+
   override fun onDestroy() {
     try {
       activeInstance = null

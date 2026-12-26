@@ -501,6 +501,7 @@ private fun MediaFetcherSheetContent(
           onSelectFormat = { fmt, key ->
             selectedFormatKey = key
             actions.onFormatSelected(fmt)
+            dispatchFormatDownload(fmt)
           },
           onQuickDownload = { fmt ->
             actions.onFormatSelected(fmt)

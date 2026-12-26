@@ -1,6 +1,7 @@
 package com.oneforall.oneforall.ui
 
 import android.Manifest
+import android.content.Intent
 import android.content.pm.PackageManager
 import android.os.Build
 import android.os.Bundle
@@ -52,12 +53,20 @@ import kotlinx.coroutines.withContext
  */
 class MainActivity : ComponentActivity() {
   private var attachedViewModel: OneForAllViewModel? = null
+  private var incomingLink by mutableStateOf<String?>(null)
+
+  override fun onNewIntent(intent: Intent) {
+    super.onNewIntent(intent)
+    setIntent(intent)
+    intent.downloadLink()?.let { incomingLink = it }
+  }
 
   @OptIn(ExperimentalMaterial3WindowSizeClassApi::class)
   override fun onCreate(savedInstanceState: Bundle?) {
     installSplashScreen()
     super.onCreate(savedInstanceState)
     enableEdgeToEdge()
+    if (savedInstanceState == null) incomingLink = intent?.downloadLink()
 
     setContent {
       val windowSizeClass = calculateWindowSizeClass(this)
@@ -117,7 +126,28 @@ class MainActivity : ComponentActivity() {
               }
             }
 
+          val localNetworkLauncher =
+            rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
+              // The first probe ran without access, so repeat it once access is granted.
+              val pending = viewModel.urlProbeState.value.url
+              if (granted && pending.isNotBlank()) {
+                viewModel.probeDownloadUrl(url = pending, immediate = true)
+              }
+            }
+
           AppScaffold(
+            incomingLink = incomingLink,
+            onIncomingLinkConsumed = { incomingLink = null },
+            onLocalNetworkUrl = { url ->
+              if (
+                Build.VERSION.SDK_INT >= 37 &&
+                  isLocalNetworkUrl(url) &&
+                  checkSelfPermission(Manifest.permission.ACCESS_LOCAL_NETWORK) !=
+                    PackageManager.PERMISSION_GRANTED
+              ) {
+                localNetworkLauncher.launch(Manifest.permission.ACCESS_LOCAL_NETWORK)
+              }
+            },
             viewModel = viewModel,
             widthSizeClass = windowSizeClass.widthSizeClass,
             onRequestNotificationPermission = requestNotificationsIfNeeded,

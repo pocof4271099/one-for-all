@@ -1,5 +1,7 @@
 package com.oneforall.oneforall.ui
 
+import kotlinx.coroutines.flow.first
+import androidx.compose.runtime.key
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.tween
@@ -111,6 +113,9 @@ fun AppScaffold(
   widthSizeClass: WindowWidthSizeClass,
   onRequestNotificationPermission: () -> Unit,
   browserContent: (@Composable (onClose: () -> Unit) -> Unit)? = null,
+  incomingLink: String? = null,
+  onIncomingLinkConsumed: () -> Unit = {},
+  onLocalNetworkUrl: (String) -> Unit = {},
 ) {
   val snackbarHostState = remember { SnackbarHostState() }
   ToastSnackbarEffect(
@@ -131,6 +136,27 @@ fun AppScaffold(
     if (isBrowserOpen && !browserMounted) {
       browserMounted = true
     }
+  }
+
+  // A shared or opened link pre-fills the add sheet once the engine has loaded saved settings.
+  LaunchedEffect(incomingLink) {
+    val link = incomingLink ?: return@LaunchedEffect
+    viewModel.uiState.first { it.isInitialized }
+    val settings = viewModel.snapshot.value.settings
+    isBrowserOpen = false
+    selectedTaskId = null
+    selectedSettingsCategory = null
+    activeRoot = RootDestination.DOWNLOADS
+    viewModel.clearUrlProbe()
+    fabLaunchContext =
+      FabOverlayLaunchContext(
+        initialClipboardUrl = link,
+        defaultConnections = settings.defaultConnections,
+        savePath = settings.defaultDownloadDir,
+        sniffedAssets = emptyList(),
+      )
+    showAddDownloadDialog = true
+    onIncomingLinkConsumed()
   }
 
   // Drive Rust's dedicated 250ms live telemetry poller strictly while TaskDetailsScreen is open.
@@ -255,8 +281,10 @@ fun AppScaffold(
               )
             }
         Box(modifier = Modifier.fillMaxSize().zIndex(2f)) {
+          key(launchCtx.initialClipboardUrl) {
           AddDownloadOverlayHost(
             viewModel = viewModel,
+            onLocalNetworkUrl = onLocalNetworkUrl,
             launchContext = launchCtx,
             onRequestNotificationPermission = onRequestNotificationPermission,
             onDismiss = {
@@ -264,6 +292,7 @@ fun AppScaffold(
               fabLaunchContext = null
             },
           )
+          }
         }
       }
     }
@@ -469,6 +498,7 @@ private fun AddDownloadOverlayHost(
   launchContext: FabOverlayLaunchContext,
   onRequestNotificationPermission: () -> Unit,
   onDismiss: () -> Unit,
+  onLocalNetworkUrl: (String) -> Unit,
 ) {
   // Collects ONLY probe state — completely isolated from 250ms active download snapshot ticks!
   val urlProbeState by viewModel.urlProbeState.collectAsStateWithLifecycle()
@@ -481,9 +511,11 @@ private fun AddDownloadOverlayHost(
     sniffedAssets = launchContext.sniffedAssets,
     onReadClipboardAsync = viewModel::readClipboardTextAsync,
     onProbeUrl = { url, immediate ->
+      if (immediate) onLocalNetworkUrl(url)
       viewModel.probeDownloadUrl(url = url, immediate = immediate)
     },
     onProbeUrlWithHeaders = { url, headers, immediate ->
+      if (immediate) onLocalNetworkUrl(url)
       viewModel.probeDownloadUrl(url = url, headers = headers, immediate = immediate)
     },
     onClearProbe = viewModel::clearUrlProbe,
@@ -501,6 +533,7 @@ private fun AddDownloadOverlayHost(
       knownTotalBytes,
       knownSupportsRange,
       ->
+      onLocalNetworkUrl(url)
       onRequestNotificationPermission()
       viewModel.enqueueDownload(
         url = url,

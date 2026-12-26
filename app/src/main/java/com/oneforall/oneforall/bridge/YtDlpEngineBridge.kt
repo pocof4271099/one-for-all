@@ -60,11 +60,12 @@ import kotlinx.coroutines.withContext
  */
 object YtDlpEngineBridge {
   private const val TAG = "YtDlpEngineBridge"
-  private const val UPDATE_STAMP_FILE = "yt_dlp_last_update_ts"
+  private const val UPDATE_STAMP_FILE = "yt_dlp_nightly_update_ts"
   private const val COOKIES_CACHE_FILE = "yt_cookies.txt"
   private const val YTDLP_CACHE_DIR_NAME = "ytdlp_cache"
   private const val UPDATE_INTERVAL_MS = 12L * 60L * 60L * 1000L
   private const val BACKGROUND_UPDATE_DELAY_MS = 30_000L
+  private const val FAILURE_UPDATE_COOLDOWN_MS = 60L * 60L * 1000L
   private const val PROGRESS_EMIT_INTERVAL_MS = 200L
   private const val STRATEGY0_EXTRACTOR_SKIP_SUFFIX =
     "skip=hls,dash,translated_subs;player_skip=configs,initial_data"
@@ -117,6 +118,7 @@ object YtDlpEngineBridge {
   private val fetchSlotLock = Any()
   private val updateLock = Any()
   private val updateScheduled = AtomicBoolean(false)
+  private val lastFailureUpdateMs = java.util.concurrent.atomic.AtomicLong(0L)
   private val procSeq = AtomicLong(0L)
   private val activeFetchSeq = AtomicLong(0L)
   private val activeFetchVideoId = AtomicReference<String?>(null)
@@ -263,6 +265,7 @@ object YtDlpEngineBridge {
             rustActiveDownloads > 0
         ) {
           Log.i(TAG, "Skipping background yt-dlp update while download/fetch is active")
+          updateScheduled.set(false) // Try again on the next initialization call.
           return@launch
         }
         val stampFile = File(ctx.noBackupFilesDir, UPDATE_STAMP_FILE)
@@ -285,6 +288,21 @@ object YtDlpEngineBridge {
     }
   }
 
+  /**
+   * YouTube changes often break an older yt-dlp. After a failed attempt, update at most once an
+   * hour, and only while no other yt-dlp download is using the files being replaced.
+   */
+  private fun updateAfterFailure(ctx: Context) {
+    val now = SystemClock.elapsedRealtime()
+    val last = lastFailureUpdateMs.get()
+    if (activeDownloadProcs.isNotEmpty() || (last != 0L && now - last < FAILURE_UPDATE_COOLDOWN_MS)) {
+      return
+    }
+    if (lastFailureUpdateMs.compareAndSet(last, now)) {
+      runYoutubeDlSelfUpdate(ctx, reason = "after_failure")
+    }
+  }
+
   private fun recordUpdateSuccessTimestamp(stampFile: File, nowMs: Long) {
     runCatching {
       stampFile.parentFile?.mkdirs()
@@ -299,24 +317,6 @@ object YtDlpEngineBridge {
    */
   private fun runYoutubeDlSelfUpdate(ctx: Context, reason: String): Boolean =
     synchronized(updateLock) {
-      val stableResult =
-        runCatching {
-          YoutubeDL.getInstance().updateYoutubeDL(ctx, YoutubeDL.UpdateChannel.STABLE)
-        }
-      if (stableResult.isSuccess) {
-        val status = stableResult.getOrNull()
-        val ver = runCatching { YoutubeDL.getInstance().version(ctx) }.getOrNull().orEmpty()
-        Log.i(
-          TAG,
-          "yt-dlp STABLE update ($reason) completed: status=$status, version=${ver.ifBlank { "unknown" }}",
-        )
-        return@synchronized true
-      }
-
-      Log.w(
-        TAG,
-        "yt-dlp STABLE update ($reason) failed (${stableResult.exceptionOrNull()?.message}); trying NIGHTLY",
-      )
       val nightlyResult =
         runCatching {
           YoutubeDL.getInstance().updateYoutubeDL(ctx, YoutubeDL.UpdateChannel.NIGHTLY)
@@ -333,7 +333,25 @@ object YtDlpEngineBridge {
 
       Log.w(
         TAG,
-        "yt-dlp NIGHTLY update ($reason) failed: ${nightlyResult.exceptionOrNull()?.message}",
+        "yt-dlp NIGHTLY update ($reason) failed (${nightlyResult.exceptionOrNull()?.message}); trying STABLE",
+      )
+      val stableResult =
+        runCatching {
+          YoutubeDL.getInstance().updateYoutubeDL(ctx, YoutubeDL.UpdateChannel.STABLE)
+        }
+      if (stableResult.isSuccess) {
+        val status = stableResult.getOrNull()
+        val ver = runCatching { YoutubeDL.getInstance().version(ctx) }.getOrNull().orEmpty()
+        Log.i(
+          TAG,
+          "yt-dlp STABLE update ($reason) completed: status=$status, version=${ver.ifBlank { "unknown" }}",
+        )
+        return@synchronized true
+      }
+
+      Log.w(
+        TAG,
+        "yt-dlp STABLE update ($reason) failed: ${stableResult.exceptionOrNull()?.message}",
       )
       false
     }
@@ -641,6 +659,7 @@ object YtDlpEngineBridge {
           return "__YTDLP_CANCELLED__"
         }
         clearYtDlpCacheDir(ctx)
+        updateAfterFailure(ctx)
       }
       val cacheDir = resolveYtDlpCacheDir(ctx)
       val useNoCacheDir = strategy == 2
@@ -747,7 +766,6 @@ object YtDlpEngineBridge {
           addOption("--ignore-config")
           addOption("--no-check-formats")
           addOption("--no-warnings")
-          addOption("--no-check-certificates")
           addOption("--no-write-subs")
           addOption("--no-write-auto-subs")
           addOption("--no-write-thumbnail")
@@ -1091,6 +1109,8 @@ object YtDlpEngineBridge {
       }
     }
 
+    updateAfterFailure(ctx)
+
     if (isCacheInvalidationError(lastAttempt.errorText)) {
       clearYtDlpCacheDir(ctx)
     }
@@ -1198,7 +1218,6 @@ object YtDlpEngineBridge {
             addOption("--force-overwrites")
             addOption("--no-mtime")
             addOption("--no-warnings")
-            addOption("--no-check-certificates")
             addOption("--no-write-subs")
             addOption("--no-write-auto-subs")
             addOption("--no-write-thumbnail")
