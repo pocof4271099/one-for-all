@@ -1,0 +1,282 @@
+app/src/main/rust/src/youtube_innertube.rs
+3249,3255d
+3239,3246c
+            // Only IOS: use the HLS manifest from this same response when DASH is refused.
+            let manifest = json_val
+                .get("streamingData")
+                .and_then(|sd| sd.get("hlsManifestUrl"))
+                .and_then(Value::as_str)
+                .filter(|_| profile.client_name == IOS_PROFILE.client_name);
+            let hls = match manifest {
+                Some(url) => {
+                    resolve_ios_hls_formats(&client, url, profile.user_agent, meta.duration_secs)
+                        .await
+                }
+                None => None,
+            };
+            match hls {
+                Some(formats) => {
+                    info!(
+                        "Rust InnerTube (IOS) HLS VERIFIED {} formats for {} in {}ms (DASH: {})",
+                        formats.len(),
+                        clean_vid,
+                        started.elapsed().as_millis(),
+                        err
+                    );
+                    let count = formats.len();
+                    (formats, count)
+                }
+                None => {
+                    warn!(
+                        "Rust InnerTube ({}) produced no usable formats for {} in {}ms: {}",
+                        profile.client_name,
+                        clean_vid,
+                        started.elapsed().as_millis(),
+                        err
+                    );
+                    return Err(err);
+                }
+            }
+.
+3227,3236c
+    let player_js_hint = get_webview_player_js_url_hint(&clean_vid);
+    let dash = async {
+        let (formats, count) = finalize_candidates_with_qjs_hint(
+            &client,
+            &clean_vid,
+            profile,
+            &session,
+            candidates,
+            player_js_hint.as_deref(),
+        )
+        .await?;
+        // Dual preflight gate: mid-file video (>= 4 MiB when clen > 8 MiB) + audio in parallel.
+        verify_dual_preflight(&client, profile, &formats, &session).await?;
+        Ok::<_, InnerTubeError>((formats, count))
+    }
+    .await;
+
+    let (raw_formats, direct_count) = match dash {
+.
+3085a
+/// Reads `/itag/<id>/` from a googlevideo HLS playlist path.
+fn hls_path_itag(url: &str) -> Option<u32> {
+    url.split("/itag/").nth(1)?.split('/').next()?.parse().ok()
+}
+
+async fn fetch_hls_text(client: &Client, url: &str, user_agent: &str) -> Option<(Url, String)> {
+    let response = client
+        .get(url)
+        .timeout(HLS_FETCH_TIMEOUT)
+        .header(USER_AGENT, user_agent)
+        .send()
+        .await
+        .ok()?;
+    if !response.status().is_success() {
+        return None;
+    }
+    let base = response.url().clone();
+    let body = response.text().await.ok()?;
+    (body.len() <= HLS_PLAYLIST_MAX_BYTES).then_some((base, body))
+}
+
+/// Checks that the middle segment of a finished (non-live) media playlist can be read.
+async fn probe_hls_mid_segment(client: &Client, playlist_url: &str, user_agent: &str) -> bool {
+    let Some((base, body)) = fetch_hls_text(client, playlist_url, user_agent).await else {
+        return false;
+    };
+    let Ok(media) = parse_media_playlist(&base, &body) else {
+        return false;
+    };
+    if !media.is_endlist {
+        return false;
+    }
+    let Some(segment) = media.segments.get(media.segments.len() / 2) else {
+        return false;
+    };
+    client
+        .get(&segment.url)
+        .timeout(PREFLIGHT_TIMEOUT)
+        .header(USER_AGENT, user_agent)
+        .send()
+        .await
+        .is_ok_and(|r| r.status().is_success())
+}
+
+/// Turns an IOS `hlsManifestUrl` into video variants and audio renditions, after verifying one
+/// segment of the best video variant and of its audio.
+async fn resolve_ios_hls_formats(
+    client: &Client,
+    manifest_url: &str,
+    user_agent: &'static str,
+    duration_secs: u64,
+) -> Option<Vec<RawYtDlpFormat>> {
+    let (base, body) = fetch_hls_text(client, manifest_url, user_agent).await?;
+    let master = parse_master_playlist(&base, &body).ok()?;
+    let top = master.variants.first()?;
+    let audio_ok = async {
+        match top.audio_url.as_deref() {
+            Some(url) => probe_hls_mid_segment(client, url, user_agent).await,
+            None => true,
+        }
+    };
+    let (video_ok, audio_ok) = tokio::join!(
+        probe_hls_mid_segment(client, &top.url, user_agent),
+        audio_ok
+    );
+    if !video_ok || !audio_ok {
+        return None;
+    }
+
+    let headers = HashMap::from([("User-Agent".to_string(), user_agent.to_string())]);
+    let estimate = |kbps: f64| (kbps * 1000.0 / 8.0 * duration_secs as f64) as u64;
+    let mut formats = Vec::new();
+
+    for (index, variant) in master.variants.iter().enumerate() {
+        let Some(tier) = resolve_youtube_standard_tier(variant.width, variant.height) else {
+            continue;
+        };
+        let codecs = variant.codecs.as_deref().unwrap_or("");
+        let find = |prefixes: &[&str]| {
+            codecs
+                .split(',')
+                .map(str::trim)
+                .find(|c| prefixes.iter().any(|p| c.starts_with(p)))
+                .unwrap_or("")
+                .to_string()
+        };
+        let has_audio = variant.audio_url.is_none() && !find(&["mp4a"]).is_empty();
+        let kbps = variant.average_bandwidth.unwrap_or(variant.bandwidth) as f64 / 1000.0;
+        let itag = hls_path_itag(&variant.url);
+        formats.push(RawYtDlpFormat {
+            format_id: itag.map_or_else(|| format!("hls-{index}"), |i| i.to_string()),
+            itag,
+            url: variant.url.clone(),
+            ext: "mp4".to_string(),
+            vcodec: find(&["avc1", "vp09", "vp9", "av01"]),
+            acodec: if has_audio { find(&["mp4a"]) } else { String::new() },
+            width: variant.width,
+            height: Some(tier),
+            fps: variant.frame_rate.map(f64::from),
+            tbr_kbps: kbps,
+            abr_kbps: 0.0,
+            total_bytes: estimate(kbps),
+            protocol: "m3u8_native".to_string(),
+            is_hls: true,
+            has_video: true,
+            has_audio,
+            needs_ytdlp_url_resolve: false,
+            http_headers: headers.clone(),
+        });
+    }
+
+    for rendition in &master.audio_renditions {
+        // One rendition per group: the default (original language) track when marked.
+        let preferred = master
+            .audio_renditions
+            .iter()
+            .find(|a| a.group_id == rendition.group_id && a.is_default)
+            .or_else(|| {
+                master
+                    .audio_renditions
+                    .iter()
+                    .find(|a| a.group_id == rendition.group_id)
+            });
+        if preferred.map(|a| a.uri.as_str()) != Some(rendition.uri.as_str()) {
+            continue;
+        }
+        let kbps = if rendition.group_id == "233" { 48.0 } else { 128.0 };
+        let itag = hls_path_itag(&rendition.uri);
+        formats.push(RawYtDlpFormat {
+            format_id: itag.map_or_else(|| rendition.group_id.clone(), |i| i.to_string()),
+            itag,
+            url: rendition.uri.clone(),
+            ext: "mp4".to_string(),
+            vcodec: String::new(),
+            acodec: "mp4a.40.2".to_string(),
+            width: None,
+            height: None,
+            fps: None,
+            tbr_kbps: kbps,
+            abr_kbps: kbps,
+            total_bytes: estimate(kbps),
+            protocol: "m3u8_native".to_string(),
+            is_hls: true,
+            has_video: false,
+            has_audio: true,
+            needs_ytdlp_url_resolve: false,
+            http_headers: headers.clone(),
+        });
+    }
+
+    formats.iter().any(|f| f.has_video).then_some(formats)
+}
+
+.
+2955,2960c
+    // An empty list is rejected by the finalize step, so `meta` stays usable for HLS.
+.
+1370c
+    client_version: "2.20261201.01.00",
+.
+447a
+        .or_else(|| {
+            // `base.js` is shared across videos, so the newest captured URL is a good hint.
+            store
+                .values()
+                .filter(|s| now.saturating_sub(s.stored_at_epoch) < WEBVIEW_PLAYER_TTL_SECS)
+                .filter(|s| s.player_js_url.is_some())
+                .max_by_key(|s| s.slot_seq)
+                .and_then(|s| s.player_js_url.clone())
+        })
+.
+432a
+        .filter(|s| !s.sabr_only)
+.
+414a
+            sabr_only,
+.
+406d
+332a
+    let (mut direct_url, mut cipher_url, mut sabr_formats) = (0usize, 0usize, 0usize);
+    for key in ["adaptiveFormats", "formats"] {
+        let entries = pr
+            .get("streamingData")
+            .and_then(|sd| sd.get(key))
+            .and_then(Value::as_array);
+        for entry in entries.into_iter().flatten() {
+            let has = |name: &str| {
+                entry
+                    .get(name)
+                    .and_then(Value::as_str)
+                    .is_some_and(|v| !v.trim().is_empty())
+            };
+            if has("url") {
+                direct_url += 1;
+            } else if has("signatureCipher") || has("cipher") {
+                cipher_url += 1;
+            } else {
+                sabr_formats += 1;
+            }
+        }
+    }
+    let sabr_only = direct_url == 0 && cipher_url == 0;
+    if sabr_only {
+        log::debug!(
+            "WebView playerResponse is SABR-only ({sabr_formats} formats); skipping libqjs decipher"
+        );
+    }
+
+.
+250a
+    /// No format has a `url` or `signatureCipher`, so there is nothing for `libqjs` to solve.
+    sabr_only: bool,
+.
+242d
+51a
+const HLS_FETCH_TIMEOUT: Duration = Duration::from_millis(3_000);
+const HLS_PLAYLIST_MAX_BYTES: usize = 2 * 1024 * 1024;
+.
+22a
+use crate::hls_downloader::{parse_master_playlist, parse_media_playlist};
+.
