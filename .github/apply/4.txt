@@ -1,0 +1,63 @@
+app/src/main/rust/src/media_fetcher.rs
+6187a
+}
+
+/// True for `c=ANDROID` stream URLs, written as a query pair or an HLS path component.
+fn is_android_gvs_url(url: &str) -> bool {
+    extract_gvs_client_name(url).is_some_and(|c| c == "ANDROID") || url.contains("/c/ANDROID/")
+.
+5538c
+        let mut quality_label = build_youtube_quality_label(tier_p, is_high_fps, codec_family);
+        if chosen.is_hls {
+            quality_label.push_str(" HLS");
+        }
+.
+5528c
+        };
+        let Some((chosen, paired_audio)) = pick(false).or_else(|| pick(true)) else {
+.
+5526c
+                hls.map(|h| (h, if h.has_audio { None } else { preferred_audio }))
+.
+5498,5524c
+        let best_of = |android: bool, want: fn(&RawYtDlpFormat) -> bool| {
+            candidates
+                .iter()
+                .copied()
+                .filter(|c| is_android_gvs_url(&c.url) == android && want(c))
+                .max_by(|a, b| compare_video_bucket_candidates(a, b))
+        };
+        let pick = |android: bool| {
+            let adaptive = best_of(android, |c| !c.is_hls && !c.has_audio);
+            let progressive = best_of(android, |c| !c.is_hls && c.has_audio);
+            let hls = best_of(android, |c| c.is_hls);
+            if let (Some(adapt), Some(audio)) = (adaptive, preferred_audio) {
+                Some((adapt, Some(audio)))
+            } else if let Some(prog) = progressive {
+                Some((prog, None))
+            } else if let Some(adapt) = adaptive {
+                Some((adapt, best_any_audio))
+.
+5494,5495c
+            VideoCodecFamily::Vp9 => best_webm_audio.filter(usable).or(best_any_audio),
+            VideoCodecFamily::H264 | VideoCodecFamily::Av1 => {
+                best_m4a_audio.filter(usable).or(best_any_audio)
+            }
+.
+5465a
+        .filter(usable)
+        .or_else(|| best_webm_audio.filter(usable))
+        .or(best_m4a_audio)
+.
+5464a
+    let usable = |f: &&RawYtDlpFormat| !is_android_gvs_url(&f.url);
+.
+5428,5429c
+        (!is_android_gvs_url(&a.url))
+            .cmp(&(!is_android_gvs_url(&b.url)))
+            .then_with(|| (!a.is_hls).cmp(&(!b.is_hls)))
+.
+5426a
+    // `c=ANDROID` URLs are refused by GVS, so anything else (HLS included) ranks above them.
+.
+2449,2450d
