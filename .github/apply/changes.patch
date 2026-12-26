@@ -1,0 +1,329 @@
+diff --git a/app/src/main/AndroidManifest.xml b/app/src/main/AndroidManifest.xml
+--- a/app/src/main/AndroidManifest.xml
++++ b/app/src/main/AndroidManifest.xml
+@@ -6,2 +6,3 @@
+     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
++    <uses-permission android:name="android.permission.ACCESS_LOCAL_NETWORK" />
+     <uses-permission android:name="android.permission.WAKE_LOCK" />
+@@ -34,3 +35,3 @@
+             android:label="@string/app_name"
+-            android:launchMode="singleTop"
++            android:launchMode="singleTask"
+             android:resizeableActivity="true"
+@@ -42,2 +43,13 @@
+             </intent-filter>
++            <intent-filter>
++                <action android:name="android.intent.action.SEND" />
++                <category android:name="android.intent.category.DEFAULT" />
++                <data android:mimeType="text/plain" />
++            </intent-filter>
++            <intent-filter>
++                <action android:name="android.intent.action.VIEW" />
++                <category android:name="android.intent.category.DEFAULT" />
++                <category android:name="android.intent.category.BROWSABLE" />
++                <data android:scheme="ed2k" />
++            </intent-filter>
+         </activity>
+diff --git a/app/src/main/java/com/oneforall/oneforall/bridge/YtDlpEngineBridge.kt b/app/src/main/java/com/oneforall/oneforall/bridge/YtDlpEngineBridge.kt
+--- a/app/src/main/java/com/oneforall/oneforall/bridge/YtDlpEngineBridge.kt
++++ b/app/src/main/java/com/oneforall/oneforall/bridge/YtDlpEngineBridge.kt
+@@ -62,3 +62,3 @@ object YtDlpEngineBridge {
+   private const val TAG = "YtDlpEngineBridge"
+-  private const val UPDATE_STAMP_FILE = "yt_dlp_last_update_ts"
++  private const val UPDATE_STAMP_FILE = "yt_dlp_nightly_update_ts"
+   private const val COOKIES_CACHE_FILE = "yt_cookies.txt"
+@@ -67,2 +67,3 @@ object YtDlpEngineBridge {
+   private const val BACKGROUND_UPDATE_DELAY_MS = 30_000L
++  private const val FAILURE_UPDATE_COOLDOWN_MS = 60L * 60L * 1000L
+   private const val PROGRESS_EMIT_INTERVAL_MS = 200L
+@@ -119,2 +120,3 @@ object YtDlpEngineBridge {
+   private val updateScheduled = AtomicBoolean(false)
++  private val lastFailureUpdateMs = java.util.concurrent.atomic.AtomicLong(0L)
+   private val procSeq = AtomicLong(0L)
+@@ -265,2 +267,3 @@ object YtDlpEngineBridge {
+           Log.i(TAG, "Skipping background yt-dlp update while download/fetch is active")
++          updateScheduled.set(false) // Try again on the next initialization call.
+           return@launch
+@@ -287,2 +290,17 @@ object YtDlpEngineBridge {
+ 
++  /**
++   * YouTube changes often break an older yt-dlp. After a failed attempt, update at most once an
++   * hour, and only while no other yt-dlp download is using the files being replaced.
++   */
++  private fun updateAfterFailure(ctx: Context) {
++    val now = SystemClock.elapsedRealtime()
++    val last = lastFailureUpdateMs.get()
++    if (activeDownloadProcs.isNotEmpty() || (last != 0L && now - last < FAILURE_UPDATE_COOLDOWN_MS)) {
++      return
++    }
++    if (lastFailureUpdateMs.compareAndSet(last, now)) {
++      runYoutubeDlSelfUpdate(ctx, reason = "after_failure")
++    }
++  }
++
+   private fun recordUpdateSuccessTimestamp(stampFile: File, nowMs: Long) {
+@@ -301,8 +319,8 @@ object YtDlpEngineBridge {
+     synchronized(updateLock) {
+-      val stableResult =
++      val nightlyResult =
+         runCatching {
+-          YoutubeDL.getInstance().updateYoutubeDL(ctx, YoutubeDL.UpdateChannel.STABLE)
++          YoutubeDL.getInstance().updateYoutubeDL(ctx, YoutubeDL.UpdateChannel.NIGHTLY)
+         }
+-      if (stableResult.isSuccess) {
+-        val status = stableResult.getOrNull()
++      if (nightlyResult.isSuccess) {
++        val status = nightlyResult.getOrNull()
+         val ver = runCatching { YoutubeDL.getInstance().version(ctx) }.getOrNull().orEmpty()
+@@ -310,3 +328,3 @@ object YtDlpEngineBridge {
+           TAG,
+-          "yt-dlp STABLE update ($reason) completed: status=$status, version=${ver.ifBlank { "unknown" }}",
++          "yt-dlp NIGHTLY update ($reason) completed: status=$status, version=${ver.ifBlank { "unknown" }}",
+         )
+@@ -317,10 +335,10 @@ object YtDlpEngineBridge {
+         TAG,
+-        "yt-dlp STABLE update ($reason) failed (${stableResult.exceptionOrNull()?.message}); trying NIGHTLY",
++        "yt-dlp NIGHTLY update ($reason) failed (${nightlyResult.exceptionOrNull()?.message}); trying STABLE",
+       )
+-      val nightlyResult =
++      val stableResult =
+         runCatching {
+-          YoutubeDL.getInstance().updateYoutubeDL(ctx, YoutubeDL.UpdateChannel.NIGHTLY)
++          YoutubeDL.getInstance().updateYoutubeDL(ctx, YoutubeDL.UpdateChannel.STABLE)
+         }
+-      if (nightlyResult.isSuccess) {
+-        val status = nightlyResult.getOrNull()
++      if (stableResult.isSuccess) {
++        val status = stableResult.getOrNull()
+         val ver = runCatching { YoutubeDL.getInstance().version(ctx) }.getOrNull().orEmpty()
+@@ -328,3 +346,3 @@ object YtDlpEngineBridge {
+           TAG,
+-          "yt-dlp NIGHTLY update ($reason) completed: status=$status, version=${ver.ifBlank { "unknown" }}",
++          "yt-dlp STABLE update ($reason) completed: status=$status, version=${ver.ifBlank { "unknown" }}",
+         )
+@@ -335,3 +353,3 @@ object YtDlpEngineBridge {
+         TAG,
+-        "yt-dlp NIGHTLY update ($reason) failed: ${nightlyResult.exceptionOrNull()?.message}",
++        "yt-dlp STABLE update ($reason) failed: ${stableResult.exceptionOrNull()?.message}",
+       )
+@@ -643,2 +661,3 @@ object YtDlpEngineBridge {
+         clearYtDlpCacheDir(ctx)
++        updateAfterFailure(ctx)
+       }
+@@ -749,3 +768,2 @@ object YtDlpEngineBridge {
+           addOption("--no-warnings")
+-          addOption("--no-check-certificates")
+           addOption("--no-write-subs")
+@@ -1093,2 +1111,4 @@ object YtDlpEngineBridge {
+ 
++    updateAfterFailure(ctx)
++
+     if (isCacheInvalidationError(lastAttempt.errorText)) {
+@@ -1200,3 +1220,2 @@ object YtDlpEngineBridge {
+             addOption("--no-warnings")
+-            addOption("--no-check-certificates")
+             addOption("--no-write-subs")
+diff --git a/app/src/main/java/com/oneforall/oneforall/service/DownloadForegroundService.kt b/app/src/main/java/com/oneforall/oneforall/service/DownloadForegroundService.kt
+--- a/app/src/main/java/com/oneforall/oneforall/service/DownloadForegroundService.kt
++++ b/app/src/main/java/com/oneforall/oneforall/service/DownloadForegroundService.kt
+@@ -174,2 +174,34 @@ class DownloadForegroundService : Service() {
+ 
++  /**
++   * Android 15+ caps background dataSync time. The service must stop within seconds of this
++   * callback or the system crashes the app, so stop first and pause tasks off the main thread.
++   */
++  override fun onTimeout(startId: Int, fgsType: Int) {
++    Log.w(TAG, "dataSync time limit reached; pausing downloads")
++    CoroutineScope(Dispatchers.IO).launch {
++      (application as? OneForAllApp)?.awaitNativeCoreReady()
++      pauseActiveTasks(NativeRustBridge.safeGetSnapshot())
++    }
++    stopSelfCleanly()
++    postTimeLimitNotification()
++  }
++
++  private fun postTimeLimitNotification() {
++    val notification =
++      NotificationCompat.Builder(this, buildNotification(EngineSnapshotDto()).channelId.orEmpty())
++        .setSmallIcon(android.R.drawable.stat_sys_warning)
++        .setContentTitle(getString(R.string.notif_time_limit_title))
++        .setContentText(getString(R.string.notif_time_limit_text))
++        .setContentIntent(
++          packageManager.getLaunchIntentForPackage(packageName)?.let {
++            PendingIntent.getActivity(this, 0, it, PendingIntent.FLAG_IMMUTABLE)
++          }
++        )
++        .setAutoCancel(true)
++        .build()
++    runCatching {
++      getSystemService(NotificationManager::class.java)?.notify(NOTIFICATION_ID + 1, notification)
++    }.onFailure { Log.w(TAG, "time-limit notification failed: ${it.message}") }
++  }
++
+   override fun onDestroy() {
+diff --git a/app/src/main/java/com/oneforall/oneforall/ui/AppScaffold.kt b/app/src/main/java/com/oneforall/oneforall/ui/AppScaffold.kt
+--- a/app/src/main/java/com/oneforall/oneforall/ui/AppScaffold.kt
++++ b/app/src/main/java/com/oneforall/oneforall/ui/AppScaffold.kt
+@@ -2,2 +2,4 @@ package com.oneforall.oneforall.ui
+ 
++import kotlinx.coroutines.flow.first
++import androidx.compose.runtime.key
+ import androidx.compose.animation.AnimatedContent
+@@ -113,2 +115,5 @@ fun AppScaffold(
+   browserContent: (@Composable (onClose: () -> Unit) -> Unit)? = null,
++  incomingLink: String? = null,
++  onIncomingLinkConsumed: () -> Unit = {},
++  onLocalNetworkUrl: (String) -> Unit = {},
+ ) {
+@@ -135,2 +140,23 @@ fun AppScaffold(
+ 
++  // A shared or opened link pre-fills the add sheet once the engine has loaded saved settings.
++  LaunchedEffect(incomingLink) {
++    val link = incomingLink ?: return@LaunchedEffect
++    viewModel.uiState.first { it.isInitialized }
++    val settings = viewModel.snapshot.value.settings
++    isBrowserOpen = false
++    selectedTaskId = null
++    selectedSettingsCategory = null
++    activeRoot = RootDestination.DOWNLOADS
++    viewModel.clearUrlProbe()
++    fabLaunchContext =
++      FabOverlayLaunchContext(
++        initialClipboardUrl = link,
++        defaultConnections = settings.defaultConnections,
++        savePath = settings.defaultDownloadDir,
++        sniffedAssets = emptyList(),
++      )
++    showAddDownloadDialog = true
++    onIncomingLinkConsumed()
++  }
++
+   // Drive Rust's dedicated 250ms live telemetry poller strictly while TaskDetailsScreen is open.
+@@ -257,4 +283,6 @@ fun AppScaffold(
+         Box(modifier = Modifier.fillMaxSize().zIndex(2f)) {
++          key(launchCtx.initialClipboardUrl) {
+           AddDownloadOverlayHost(
+             viewModel = viewModel,
++            onLocalNetworkUrl = onLocalNetworkUrl,
+             launchContext = launchCtx,
+@@ -266,2 +294,3 @@ fun AppScaffold(
+           )
++          }
+         }
+@@ -471,2 +500,3 @@ private fun AddDownloadOverlayHost(
+   onDismiss: () -> Unit,
++  onLocalNetworkUrl: (String) -> Unit,
+ ) {
+@@ -483,2 +513,3 @@ private fun AddDownloadOverlayHost(
+     onProbeUrl = { url, immediate ->
++      if (immediate) onLocalNetworkUrl(url)
+       viewModel.probeDownloadUrl(url = url, immediate = immediate)
+@@ -486,2 +517,3 @@ private fun AddDownloadOverlayHost(
+     onProbeUrlWithHeaders = { url, headers, immediate ->
++      if (immediate) onLocalNetworkUrl(url)
+       viewModel.probeDownloadUrl(url = url, headers = headers, immediate = immediate)
+@@ -503,2 +535,3 @@ private fun AddDownloadOverlayHost(
+       ->
++      onLocalNetworkUrl(url)
+       onRequestNotificationPermission()
+diff --git a/app/src/main/java/com/oneforall/oneforall/ui/LinkIntents.kt b/app/src/main/java/com/oneforall/oneforall/ui/LinkIntents.kt
+new file mode 100644
+--- /dev/null
++++ b/app/src/main/java/com/oneforall/oneforall/ui/LinkIntents.kt
+@@ -0,0 +1,35 @@
++package com.oneforall.oneforall.ui
++
++import android.content.Intent
++import android.net.Uri
++
++private val DOWNLOAD_LINK = Regex("""(?i)\b(?:https?://|ftp://|ed2k://|magnet:\?)\S+""")
++private const val MAX_SHARED_TEXT = 8_192
++
++/** Extracts a download link from a Share or VIEW intent. The user still confirms the download. */
++internal fun Intent.downloadLink(): String? {
++  if (flags and Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY != 0) return null
++  val text =
++    when (action) {
++      Intent.ACTION_SEND -> getCharSequenceExtra(Intent.EXTRA_TEXT)?.toString()
++      Intent.ACTION_VIEW -> dataString?.takeIf { it.startsWith("ed2k:", ignoreCase = true) }
++      else -> null
++    } ?: return null
++  return DOWNLOAD_LINK.find(text.take(MAX_SHARED_TEXT))?.value
++}
++
++/** True for literal private or link-local addresses, `.local` names and single-label hosts. */
++internal fun isLocalNetworkUrl(url: String): Boolean {
++  val uri = Uri.parse(url.trim())
++  if (uri.scheme?.lowercase() !in setOf("http", "https", "ftp")) return false
++  val host = uri.host?.lowercase()?.trim('[', ']') ?: return false
++  if (host == "localhost" || host == "::1" || host.startsWith("127.")) return false
++  if (':' in host) return host.startsWith("fe80:") || host.startsWith("fc") || host.startsWith("fd")
++  val parts = host.split('.')
++  val octets = parts.mapNotNull { it.toIntOrNull() }
++  if (parts.size == 4 && octets.size == 4) {
++    val (a, b) = octets
++    return a == 10 || (a == 172 && b in 16..31) || (a == 192 && b == 168) || (a == 169 && b == 254)
++  }
++  return host.endsWith(".local") || '.' !in host
++}
+diff --git a/app/src/main/java/com/oneforall/oneforall/ui/MainActivity.kt b/app/src/main/java/com/oneforall/oneforall/ui/MainActivity.kt
+--- a/app/src/main/java/com/oneforall/oneforall/ui/MainActivity.kt
++++ b/app/src/main/java/com/oneforall/oneforall/ui/MainActivity.kt
+@@ -3,2 +3,3 @@ package com.oneforall.oneforall.ui
+ import android.Manifest
++import android.content.Intent
+ import android.content.pm.PackageManager
+@@ -54,2 +55,9 @@ class MainActivity : ComponentActivity() {
+   private var attachedViewModel: OneForAllViewModel? = null
++  private var incomingLink by mutableStateOf<String?>(null)
++
++  override fun onNewIntent(intent: Intent) {
++    super.onNewIntent(intent)
++    setIntent(intent)
++    intent.downloadLink()?.let { incomingLink = it }
++  }
+ 
+@@ -60,2 +68,3 @@ class MainActivity : ComponentActivity() {
+     enableEdgeToEdge()
++    if (savedInstanceState == null) incomingLink = intent?.downloadLink()
+ 
+@@ -119,3 +128,24 @@ class MainActivity : ComponentActivity() {
+ 
++          val localNetworkLauncher =
++            rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
++              // The first probe ran without access, so repeat it once access is granted.
++              val pending = viewModel.urlProbeState.value.url
++              if (granted && pending.isNotBlank()) {
++                viewModel.probeDownloadUrl(url = pending, immediate = true)
++              }
++            }
++
+           AppScaffold(
++            incomingLink = incomingLink,
++            onIncomingLinkConsumed = { incomingLink = null },
++            onLocalNetworkUrl = { url ->
++              if (
++                Build.VERSION.SDK_INT >= 37 &&
++                  isLocalNetworkUrl(url) &&
++                  checkSelfPermission(Manifest.permission.ACCESS_LOCAL_NETWORK) !=
++                    PackageManager.PERMISSION_GRANTED
++              ) {
++                localNetworkLauncher.launch(Manifest.permission.ACCESS_LOCAL_NETWORK)
++              }
++            },
+             viewModel = viewModel,
+diff --git a/app/src/main/java/com/oneforall/oneforall/ui/browser/MediaFetcherBottomSheet.kt b/app/src/main/java/com/oneforall/oneforall/ui/browser/MediaFetcherBottomSheet.kt
+--- a/app/src/main/java/com/oneforall/oneforall/ui/browser/MediaFetcherBottomSheet.kt
++++ b/app/src/main/java/com/oneforall/oneforall/ui/browser/MediaFetcherBottomSheet.kt
+@@ -503,2 +503,3 @@ private fun MediaFetcherSheetContent(
+             actions.onFormatSelected(fmt)
++            dispatchFormatDownload(fmt)
+           },
+diff --git a/app/src/main/res/values/strings.xml b/app/src/main/res/values/strings.xml
+--- a/app/src/main/res/values/strings.xml
++++ b/app/src/main/res/values/strings.xml
+@@ -315,2 +315,4 @@
+     <string name="action_download_directly">Download Directly</string>
++    <string name="notif_time_limit_title">Downloads paused</string>
++    <string name="notif_time_limit_text">Android\'s background time limit was reached. Open the app and resume.</string>
+ </resources>
