@@ -1,0 +1,20 @@
+name: Apply pending patch
+on:
+  push:
+    branches: [ 'fixes/links-lan-youtube' ]
+    paths: [ '.github/workflows/apply-patch.yml' ]
+permissions:
+  contents: write
+jobs:
+  apply:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - run: |
+          set -euo pipefail
+          git apply --recount --index .github/apply/changes.patch
+          git rm -qf .github/apply/changes.patch
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git commit -qm "Apply fixes"
+          git push
