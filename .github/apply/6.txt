@@ -1,0 +1,119 @@
+app/src/main/rust/src/segment_engine.rs
+9237,9279d
+8954,8957d
+5082a
+            if queued_state.cancelled.load(Ordering::Acquire) {
+                return Err("cancelled before yt-dlp started".to_string());
+            }
+.
+5080a
+        let queued_state = Arc::clone(state);
+.
+4888c
+        if !is_staged && summary.is_fmp4 && final_path.to_ascii_lowercase().ends_with(".ts") {
+.
+4878c
+                        fallback_task.active_disk_path(),
+.
+4874a
+                let fallback_task = state.task.read().clone();
+.
+4872c
+                    "Native Rust HLS failed for task {} ({err}); attempting yt-dlp fallback",
+.
+4868,4870d
+4827c
+                .min(yt_hls_connections(state.is_audio_track.load(Ordering::Acquire)))
+.
+4792c
+            initial_task.active_disk_path(),
+.
+4789a
+        // Paired tracks write to their `.part` staging file; single tasks to the public path.
+        let is_staged = initial_task.storage_path.is_some();
+        if is_staged {
+            let _ = std::fs::remove_file(initial_task.active_disk_path());
+        }
+.
+3349c
+        if is_yt_hls_or_dash && !is_native_yt_hls_playlist(&initial_task.url) {
+.
+3284c
+                    task.max_connections = yt_hls_connections(is_audio);
+.
+2001c
+            parent_state.notify_terminal(Err(parent_reason.clone()));
+.
+1995a
+                if newly_failed {
+                    error!(
+                        "Download task {} FAILED ({}/{} bytes, onion={}): {}",
+                        task.id,
+                        task.downloaded_bytes,
+                        task.total_bytes,
+                        is_onion_url(&task.url),
+                        parent_reason
+                    );
+                }
+.
+1963c
+                    task.error_message = Some(parent_reason.clone());
+.
+1960a
+                let newly_failed = task.status != DownloadStatus::Failed;
+.
+1926c
+        let child_failed_first = child_state_opt
+            .as_ref()
+            .is_some_and(|c| c.task.read().status == DownloadStatus::Failed);
+        let parent_reason = if child_failed_first && !reason.starts_with("Audio track failed") {
+            format!("Audio track failed: {reason}")
+        } else {
+            reason.to_string()
+        };
+
+        // 1. Stop any yt-dlp process (aborting the future does not), then both Tokio tasks
+        if parent_state_opt.is_some() {
+            let _ = crate::cancel_ytdlp_download_from_native(parent_id);
+        }
+        if child_state_opt.is_some() {
+            let _ = crate::cancel_ytdlp_download_from_native(child_id);
+        }
+.
+1559a
+        let (status, child_id) = {
+            let task = state.task.read();
+            (task.status, task.child_task_id.clone())
+        };
+        if matches!(status, DownloadStatus::Failed | DownloadStatus::Completed) {
+            // A finished video can still have a running audio child.
+            if let Some(child_id) = child_id.filter(|c| c != task_id) {
+                let _ = self.pause_task(&child_id);
+            }
+            return Ok(());
+        }
+
+.
+1271c
+            max_conns = max_conns.min(yt_hls_connections(req.is_audio_track)).max(1);
+.
+136c
+const YT_HLS_VIDEO_CONNECTIONS: u8 = 16;
+const YT_HLS_AUDIO_CONNECTIONS: u8 = 4;
+
+fn yt_hls_connections(is_audio: bool) -> u8 {
+    if is_audio {
+        YT_HLS_AUDIO_CONNECTIONS
+    } else {
+        YT_HLS_VIDEO_CONNECTIONS
+    }
+}
+
+/// A plain googlevideo HLS media playlist that the native downloader can fetch itself.
+fn is_native_yt_hls_playlist(url: &str) -> bool {
+    is_youtube_or_googlevideo_host(url)
+        && Url::parse(url).is_ok_and(|u| {
+            u.path().ends_with(".m3u8") || u.path().contains("/hls_playlist/")
+        })
+}
+.
