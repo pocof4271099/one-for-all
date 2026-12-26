@@ -1,0 +1,212 @@
+app/src/main/java/com/oneforall/oneforall/ui/browser/BrowserTabManager.kt
+3411a
+    private const val MIN_SABR_PO_TOKEN_CHARS = 44
+    private const val MAX_SABR_PO_TOKEN_CHARS = 512
+.
+3410a
+    private val cachedVisitorData = AtomicReference("")
+    private val cachedYoutubeCookies = AtomicReference("")
+
+    /**
+     * Latest `(poToken, visitorData, cookies)` seen by the browser. Safe on any thread: it only
+     * reads cached values and never calls into `WebView` or `CookieManager`.
+     */
+    fun getYoutubeSessionSnapshot(): Triple<String, String, String> =
+      Triple(latestYoutubePoToken, cachedVisitorData.get(), cachedYoutubeCookies.get())
+
+.
+3320a
+                      captureSabrBody(u, m, body);
+.
+3261a
+                          emitSabrPoToken(new Uint8Array(buf), sabrVid);
+.
+3260a
+                        var sabrVid = extractWatchVid(location && location.href ? location.href : '');
+.
+3255d
+3251a
+                      captureSabrBody(reqUrl, reqMethod, gvsBody);
+.
+3209a
+            // A player-request token must not replace the streaming (SABR) token for this video.
+            var potVid = optVid || extractWatchVid(location && location.href ? location.href : '');
+            if (window.__ofaSabrPotByVid[potVid]) pot = '';
+.
+3089a
+        function readProtoVarint(bytes, pos, end){
+          var value = 0;
+          var scale = 1;
+          for (var i = 0; i < 10 && pos < end; i++) {
+            var b = bytes[pos++];
+            value += (b & 127) * scale;
+            if (b < 128) return { value: value, next: pos };
+            scale *= 128;
+          }
+          return null;
+        }
+        // Returns [start, end) of the last length-delimited `wanted` field, or null if the
+        // field is absent or the message is malformed.
+        function findProtoBytesField(bytes, start, end, wanted){
+          var pos = start;
+          var found = null;
+          while (pos < end) {
+            var tag = readProtoVarint(bytes, pos, end);
+            if (!tag) return null;
+            pos = tag.next;
+            var field = Math.floor(tag.value / 8);
+            var wire = tag.value % 8;
+            if (field === 0) return null;
+            if (wire === 0) {
+              var skipped = readProtoVarint(bytes, pos, end);
+              if (!skipped) return null;
+              pos = skipped.next;
+            } else if (wire === 1) {
+              pos += 8;
+            } else if (wire === 5) {
+              pos += 4;
+            } else if (wire === 2) {
+              var len = readProtoVarint(bytes, pos, end);
+              if (!len || len.value > end - len.next) return null;
+              if (field === wanted) found = [len.next, len.next + len.value];
+              pos = len.next + len.value;
+            } else {
+              return null;
+            }
+            if (pos > end) return null;
+          }
+          return found;
+        }
+        // VideoPlaybackAbrRequest.streamer_context (19) -> StreamerContext.po_token (2).
+        function extractSabrPoToken(bytes){
+          try {
+            if (!bytes || !bytes.length || bytes.length > 1048576) return '';
+            var context = findProtoBytesField(bytes, 0, bytes.length, 19);
+            if (!context) return '';
+            var token = findProtoBytesField(bytes, context[0], context[1], 2);
+            if (!token) return '';
+            var size = token[1] - token[0];
+            if (size < 32 || size > 512) return '';
+            var binary = '';
+            for (var i = token[0]; i < token[1]; i++) binary += String.fromCharCode(bytes[i]);
+            var pot = btoa(binary).replace(/\+/g, '-').replace(/\//g, '_');
+            return (pot.length >= 44 && pot.length <= 512) ? pot : '';
+          } catch (_sx) {}
+          return '';
+        }
+        function emitSabrPoToken(bytes, vid){
+          try {
+            var pot = extractSabrPoToken(bytes);
+            var hook = window.OneForAllYtHook;
+            if (!pot || !hook || typeof hook.onSabrPoToken !== 'function') return;
+            if (vid) {
+              window.__ofaSabrPotByVid[vid] = pot;
+              window.__ofaPotCapturedByVid[vid] = true;
+            }
+            var key = 'sabr|' + vid + '|' + pot;
+            if (window.__ofaSentPoTokens[key]) return;
+            window.__ofaSentPoTokens[key] = true;
+            hook.onSabrPoToken(vid, readVisitorData(null), pot);
+          } catch (_se) {}
+        }
+        // Only reads the body: the caller's buffer, Blob or Request is never modified or consumed.
+        function captureSabrBody(url, method, body){
+          try {
+            if (!body || method !== 'POST' || url.indexOf('googlevideo.com/videoplayback') === -1) return;
+            var vid = extractWatchVid(location && location.href ? location.href : '');
+            if (typeof Blob !== 'undefined' && body instanceof Blob) {
+              if (body.size > 1048576) return;
+              body.arrayBuffer().then(function(buf){
+                emitSabrPoToken(new Uint8Array(buf), vid);
+              }).catch(function(){});
+            } else if (typeof body !== 'string') {
+              emitSabrPoToken(bodyBytesView(body), vid);
+            }
+          } catch (_cb) {}
+        }
+.
+2911a
+            // base.js can load after the first response: look again so Rust still gets its URL.
+            if (!playerJsUrl && !window.__ofaPlayerJsRetryByVid[prVid]) {
+              window.__ofaPlayerJsRetryByVid[prVid] = true;
+              setTimeout(inspectGlobals, 500);
+              setTimeout(inspectGlobals, 1500);
+              setTimeout(inspectGlobals, 3500);
+            }
+.
+2903c
+            if (!window.__ofaSabrPotByVid[prVid] && sid && typeof sid.poToken === 'string' && sid.poToken.length >= 16) {
+.
+2773,2774c
+              if (typeof src === 'string' && src.indexOf('base.js') !== -1) {
+                var fromTag = absolutePlayerJsUrl(src);
+                if (fromTag) return fromTag;
+              }
+            }
+            var cfgMap = readYtCfg('WEB_PLAYER_CONTEXT_CONFIGS');
+            if (cfgMap && typeof cfgMap === 'object') {
+              var keys = Object.keys(cfgMap);
+              for (var k = 0; k < keys.length; k++) {
+                var fromCfg = absolutePlayerJsUrl(cfgMap[keys[k]] && cfgMap[keys[k]].jsUrl);
+                if (fromCfg) return fromCfg;
+.
+2766,2769c
+            var direct = absolutePlayerJsUrl(readYtCfg('PLAYER_JS_URL'));
+            if (direct) return direct;
+.
+2763a
+        function absolutePlayerJsUrl(raw){
+          try {
+            if (typeof raw !== 'string' || raw.indexOf('/s/player/') === -1) return '';
+            var u = new URL(raw, 'https://www.youtube.com/');
+            if (u.protocol !== 'https:') return '';
+            if (u.hostname !== 'www.youtube.com' && u.hostname !== 'm.youtube.com') return '';
+            return u.href;
+          } catch (_au) {}
+          return '';
+        }
+.
+2704a
+        if (!window.__ofaSabrPotByVid) {
+          window.__ofaSabrPotByVid = Object.create(null);
+        }
+        if (!window.__ofaPlayerJsRetryByVid) {
+          window.__ofaPlayerJsRetryByVid = Object.create(null);
+        }
+.
+2395a
+        cachedYoutubeCookies.set(cookies)
+.
+2391,2392d
+1898a
+    /** Logs the SABR source once per new token, then follows the normal session-token path. */
+    @Keep
+    @JavascriptInterface
+    fun onSabrPoToken(
+      videoId: String?,
+      visitorData: String?,
+      poToken: String?,
+    ) {
+      val cleanPot = poToken?.trim().orEmpty()
+      if (cleanPot.length !in MIN_SABR_PO_TOKEN_CHARS..MAX_SABR_PO_TOKEN_CHARS) return
+      val pageUrl = lastPageUrlByTab[tabId].orEmpty().ifBlank { this@BrowserTabManager.activeTabUrl }
+      val urlVid = extractYouTubeVideoId(pageUrl)
+      val cleanVid = videoId?.trim()?.takeIf { it.length in 6..20 } ?: urlVid.orEmpty()
+      if (isWatchOrShortsVideoUrl(pageUrl) && urlVid != null && cleanVid != urlVid) return
+      val logKey = cleanVid.ifEmpty { "unknown" }
+      if (lastLoggedPoTokenByVid.put(logKey, cleanPot) != cleanPot) {
+        Log.i(
+          TAG,
+          "Captured WebView poToken (source=sabr_proto_19_2, vid=$logKey, len=${cleanPot.length})",
+        )
+      }
+      onSessionTokens(cleanVid, visitorData, cleanPot)
+    }
+
+.
+846a
+      cachedYoutubeCookies.set("")
+.
+833d
+251d
+235d
